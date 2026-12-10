@@ -1,0 +1,142 @@
+# PS4 package build
+#
+# Builds IV0000-GOLD00064_00-GOLDENEYE6400000.pkg on a GitHub-hosted Ubuntu
+# 24.04 runner, following docs/ps4-building.md steps 1-7, and uploads it as a
+# workflow artifact.
+#
+# No ROM is used or needed: the package holds only eboot.bin and the RADV
+# driver (libGE64Radv.prx). The ROM and the files made from it (step 8) stay
+# on your own machine and go to the console's /data/GoldenEye64/data/.
+# Never add a ROM, a secret holding one, or ROM-derived files to this workflow.
+#
+# Run it from the Actions tab: "PS4 package" -> Run workflow.
+
+name: PS4 package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (XX.YY)"
+        required: true
+        default: "01.00"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ps4-pkg-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOLPHINPS4_PIN: 6297f9d5889f87fe657a3dea784ff8c6b40ed63b
+  MESA_TAG: mesa-26.0.8
+  LIBDRM_TAG: libdrm-2.4.125
+  PSB: /home/runner/dolphinps4-build
+
+jobs:
+  pkg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check version format
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "version must look like 01.00" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # 1. Host packages (clang 21 from apt.llvm.org)
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config git curl lftp \
+            python3 python3-venv python3-pil glslang-tools pacman-package-manager libarchive-tools
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          clang-21 --version
+          ld.lld-21 --version
+          llvm-ar-21 --version | head -1
+          glslangValidator --version | head -1
+
+      # 2. OpenOrbis toolchain from PacBrew (Ubuntu 24.04 ships pacman)
+      - name: Install PacBrew OpenOrbis toolchain
+        run: |
+          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/\n' \
+            | sudo tee -a /etc/pacman.conf
+          sudo pacman -Sy --noconfirm
+          sudo pacman -S --noconfirm \
+            ps4-openorbis-headers ps4-openorbis-musl ps4-openorbis-libcxx \
+            ps4-openorbis-vars ps4-openorbis-clang ps4-openorbis-create-fself \
+            ps4-openorbis-pkgtools ps4-openorbis-sdl2 ps4-openorbis-libsamplerate \
+            ps4-openorbis-zlib
+          test -f /opt/pacbrew/ps4/openorbis/ps4vars.sh
+          ls /opt/pacbrew/ps4/openorbis/bin/linux/
+
+      # 3. DolphinPS4 at the tested commit
+      - name: Fetch DolphinPS4
+        run: |
+          git clone https://github.com/iHaiDeeZ/DolphinPS4 "$HOME/DolphinPS4"
+          git -C "$HOME/DolphinPS4" checkout "$DOLPHINPS4_PIN"
+
+      # 4. PS4 C++ runtime (libc++ 21): the slowest step, so it is cached.
+      - name: Restore PS4 sysroot cache
+        id: sysroot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PSB }}/sysroot
+          key: ps4-sysroot-${{ env.DOLPHINPS4_PIN }}-llvm21.1.6-v1
+
+      - name: Build PS4 C++ runtime
+        if: steps.sysroot.outputs.cache-hit != 'true'
+        run: |
+          cd "$HOME/DolphinPS4"
+          toolchain/build-libcxx.sh
+          toolchain/build-runtime.sh
+          test -f "$PSB/sysroot/lib/libc++.a"
+
+      # 5. Mesa and libdrm sources, Mesa's build tools
+      - name: Fetch Mesa and libdrm
+        run: |
+          mkdir -p "$PSB/src" && cd "$PSB/src"
+          git clone --depth 1 --branch "$MESA_TAG" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git -C mesa apply "$HOME/DolphinPS4/patches/mesa-ps4.patch"
+          git clone --depth 1 --branch "$LIBDRM_TAG" https://gitlab.freedesktop.org/mesa/libdrm.git libdrm
+          python3 -m venv "$PSB/mesa-venv"
+          "$PSB/mesa-venv/bin/pip" install meson mako pyyaml packaging
+
+      # 7. Build and package
+      - name: Build Mesa (RADV)
+        run: bash tools_ps4/build-mesa.sh setup
+
+      - name: Build libGE64Radv.prx
+        run: bash tools_ps4/build-radv-prx.sh
+
+      - name: Build eboot.bin
+        run: bash tools_ps4/build.sh
+
+      - name: Show build log on failure
+        if: failure()
+        run: |
+          tail -n 200 build-ps4-logs/configure.log 2>/dev/null || true
+          grep -E "error:|undefined" build-ps4-logs/build.log 2>/dev/null | head -100 || true
+
+      - name: Make the package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bash tools_ps4/package.sh "$VERSION"
+          ls -l "$PSB/out"
+          sha256sum "$PSB/out"/*.pkg | tee "$PSB/out/SHA256SUMS.txt"
+
+      - name: Upload package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: goldeneye-ps4-pkg-${{ inputs.version }}
+          path: |
+            ${{ env.PSB }}/out/*.pkg
+            ${{ env.PSB }}/out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
