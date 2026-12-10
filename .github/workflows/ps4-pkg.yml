@@ -80,6 +80,9 @@ jobs:
         run: |
           git clone https://github.com/iHaiDeeZ/DolphinPS4 "$HOME/DolphinPS4"
           git -C "$HOME/DolphinPS4" checkout "$DOLPHINPS4_PIN"
+          # DolphinPS4's scripts are committed without the executable bit.
+          find "$HOME/DolphinPS4/scripts" "$HOME/DolphinPS4/toolchain" -name '*.sh' -exec chmod +x {} +
+          chmod +x "$HOME/DolphinPS4/toolchain/bin/"*
 
       # 4. PS4 C++ runtime (libc++ 21): the slowest step, so it is cached.
       - name: Restore PS4 sysroot cache
