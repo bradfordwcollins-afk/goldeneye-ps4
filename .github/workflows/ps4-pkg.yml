@@ -67,19 +67,29 @@ jobs:
           printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/\n' \
             | sudo tee -a /etc/pacman.conf
           sudo pacman -Sy --noconfirm
-          sudo pacman -S --noconfirm \
-            ps4-openorbis-headers ps4-openorbis-musl ps4-openorbis-libcxx \
-            ps4-openorbis-vars ps4-openorbis-clang ps4-openorbis-create-fself \
-            ps4-openorbis-pkgtools ps4-openorbis-sdl2 ps4-openorbis-libsamplerate \
-            ps4-openorbis-zlib
-          test -f /opt/pacbrew/ps4/openorbis/ps4vars.sh
-          ls /opt/pacbrew/ps4/openorbis/bin/linux/
+          # The whole ps4-openorbis group: besides the packages docs/ps4-building.md
+          # names, it brings orbis-lib-gen (libkernel, libSceLibcInternal, ... stubs
+          # the linker needs) and create-gp4 (used by make-pkg.sh).
+          sudo pacman -S --noconfirm --needed ps4-openorbis \
+            ps4-openorbis-sdl2 ps4-openorbis-libsamplerate ps4-openorbis-zlib
+          OO=/opt/pacbrew/ps4/openorbis
+          # PacBrew puts create-gp4 in bin/; DolphinPS4's make-pkg.sh runs it from bin/linux/.
+          if [ ! -e "$OO/bin/linux/create-gp4" ] && [ -e "$OO/bin/create-gp4" ]; then
+            sudo ln -s "$OO/bin/create-gp4" "$OO/bin/linux/create-gp4"
+          fi
+          for f in ps4vars.sh link.x lib/crt1.o lib/libkernel.so lib/libSceLibcInternal.so \
+                   bin/linux/create-gp4 bin/linux/PkgTool.Core; do
+            test -e "$OO/$f" || { echo "missing $OO/$f" >&2; ls "$OO" "$OO/lib" "$OO/bin" "$OO/bin/linux" >&2; exit 1; }
+          done
 
       # 3. DolphinPS4 at the tested commit
       - name: Fetch DolphinPS4
         run: |
           git clone https://github.com/iHaiDeeZ/DolphinPS4 "$HOME/DolphinPS4"
           git -C "$HOME/DolphinPS4" checkout "$DOLPHINPS4_PIN"
+          # DolphinPS4's scripts are committed without the executable bit.
+          find "$HOME/DolphinPS4/scripts" "$HOME/DolphinPS4/toolchain" -name '*.sh' -exec chmod +x {} +
+          chmod +x "$HOME/DolphinPS4/toolchain/bin/"*
 
       # 4. PS4 C++ runtime (libc++ 21): the slowest step, so it is cached.
       - name: Restore PS4 sysroot cache
